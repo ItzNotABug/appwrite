@@ -4,10 +4,22 @@ declare(strict_types=1);
 
 namespace Tests\E2E\Specs;
 
+use Appwrite\Platform\Modules\Advisor\Services\Http as AdvisorService;
+use Appwrite\Platform\Modules\Alerts\Services\Http as AlertsService;
+use Appwrite\Platform\Modules\Avatars\Services\Http as AvatarsService;
 use Appwrite\Platform\Modules\Databases\Services\Http as DatabasesService;
+use Appwrite\Platform\Modules\GraphQL\Services\Http as GraphQLService;
 use Appwrite\Platform\Modules\Messaging\Services\Http as MessagingService;
+use Appwrite\Platform\Modules\Migrations\Services\Http as MigrationsService;
+use Appwrite\Platform\Modules\Organization\Services\Http as OrganizationService;
+use Appwrite\Platform\Modules\Presences\Services\Http as PresencesService;
+use Appwrite\Platform\Modules\Project\Services\Http as ProjectService;
+use Appwrite\Platform\Modules\Projects\Services\Http as ProjectsService;
+use Appwrite\Platform\Modules\Reviews\Services\Http as ReviewsService;
 use Appwrite\Platform\Modules\Teams\Services\Http as TeamsService;
-use Appwrite\Platform\Modules\Users\Services\Http as UsersService;
+use Appwrite\Platform\Modules\VCS\Services\Http as VCSService;
+use Appwrite\Platform\Modules\Videos\Services\Http as VideosService;
+use Appwrite\Platform\Modules\Webhooks\Services\Http as WebhooksService;
 use Appwrite\Platform\Tasks\Specs;
 use Appwrite\Runtimes\Runtimes;
 use Appwrite\SDK\Method;
@@ -15,6 +27,7 @@ use Appwrite\SDK\Specification\SpecPlatform;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
+use Tests\Unit\SDK\ParametersTest;
 use Utopia\Cache\Adapter\None;
 use Utopia\Cache\Cache;
 use Utopia\Config\Config;
@@ -48,6 +61,8 @@ final class SpecParityTest extends TestCase
         $version = $preview === 'enabled' ? 'preview' : 'latest';
         \putenv("_APP_SDK_PREVIEW=$preview");
         Config::setParam('runtimes', (new Runtimes('v5'))->getAll(supported: false));
+        // Users has no PHP code left: both sides document it from the Rust declarations.
+        $specPlatform = new SpecPlatform($this->exportRustDeclarations(), reference: true);
         require $root . '/app/controllers/general.php';
         (new Specs())->action($version, $mode, 'no', null, null);
         $reference = $this->collect($directory, 'php');
@@ -70,6 +85,7 @@ final class SpecParityTest extends TestCase
 
         if ($mode === 'normal') {
             $spec = \json_decode(\file_get_contents("$directory/rust/open-api3-$version.json"), true, flags: JSON_THROW_ON_ERROR);
+            $this->assertSame('pingGet', $spec['paths']['/ping']['get']['operationId']);
             $this->assertNullableParameterSchemas($spec['paths']);
         }
     }
@@ -103,9 +119,19 @@ final class SpecParityTest extends TestCase
                 'Delete' => "delete{$database}Database",
             ];
             if ($api === 'Databases' || $api === 'TablesDB') {
+                $bulk = $api === 'Databases' ? 'Collections\\Documents\\Bulk' : 'Tables\\Rows\\Bulk';
+                $plural = $api === 'Databases' ? 'Documents' : 'Rows';
+                foreach (['Update', 'Upsert', 'Delete'] as $verb) {
+                    $contracts["$bulk\\$verb"] = \lcfirst($verb) . $plural;
+                }
                 $folder = $api === 'Databases' ? 'Collections\\Attributes' : 'Tables\\Columns';
                 $suffix = $api === 'Databases' ? 'Attribute' : 'Column';
-                foreach (['Email' => 'Email', 'IP' => 'Ip', 'URL' => 'Url', 'Datetime' => 'Datetime', 'Enum' => 'Enum'] as $class => $type) {
+                foreach (['Email', 'IP', 'URL', 'Datetime', 'Enum', 'Float', 'Integer', 'BigInt', 'String', 'Varchar', 'Text', 'Mediumtext', 'Longtext', 'Point', 'Line', 'Polygon', 'Relationship'] as $class) {
+                    $type = match ($class) {
+                        'IP' => 'Ip',
+                        'URL' => 'Url',
+                        default => $class,
+                    };
                     $contracts["$folder\\$class\\Create"] = "create$type$suffix";
                     $contracts["$folder\\$class\\Update"] = "update$type$suffix";
                 }
@@ -141,6 +167,9 @@ final class SpecParityTest extends TestCase
                 $contracts['Collections\\XList'] = "list{$database}Collections";
                 $contracts['Collections\\Indexes\\Get'] = "get{$database}Index";
                 $contracts['Collections\\Indexes\\XList'] = "list{$database}Indexes";
+                $contracts['Collections\\Documents\\Get'] = "get{$database}Document";
+                $contracts['Collections\\Documents\\XList'] = "list{$database}Documents";
+                $contracts['Collections\\Documents\\Queries\\Create'] = "create{$database}DocumentsQuery";
                 $contracts['Collections\\Documents\\Create'] = "create{$database}Document";
                 $contracts['Collections\\Documents\\Delete'] = "delete{$database}Document";
                 $contracts['Collections\\Documents\\Update'] = "update{$database}Document";
@@ -175,8 +204,37 @@ final class SpecParityTest extends TestCase
     public static function completeServices(): \Generator
     {
         yield 'Teams' => ['Teams', TeamsService::class];
-        yield 'Users' => ['Users', UsersService::class];
+        yield 'VCS' => ['VCS', VCSService::class];
+        yield 'Videos' => ['Videos', VideosService::class];
+        yield 'Webhooks' => ['Webhooks', WebhooksService::class];
+        yield 'Migrations' => ['Migrations', MigrationsService::class];
+        yield 'Organization' => ['Organization', OrganizationService::class];
+        yield 'Advisor' => ['Advisor', AdvisorService::class];
+        yield 'Alerts' => ['Alerts', AlertsService::class];
+        yield 'Avatars' => ['Avatars', AvatarsService::class];
+        yield 'Presences' => ['Presences', PresencesService::class];
+        yield 'Project' => ['Project', ProjectService::class];
+        yield 'Projects' => ['Projects', ProjectsService::class];
+        yield 'GraphQL' => ['GraphQL', GraphQLService::class];
+        yield 'Reviews' => ['Reviews', ReviewsService::class];
         yield 'Messaging' => ['Messaging', MessagingService::class];
+    }
+
+    /**
+     * A module with no PHP routes left keeps its released SDK param order: tests/unit/SDK/ParametersTest.php
+     * checks the PHP routes against app/config/sdks/parameters.lock.json, this the Rust declarations.
+     */
+    #[RunInSeparateProcess]
+    public function testRustOnlyModulesKeepTheLockedParameterOrder(): void
+    {
+        $this->loadRustDeclarations();
+        $rustOnly = static fn (array $methods) => \array_filter($methods, ParametersTest::rustOnly(...), ARRAY_FILTER_USE_KEY);
+
+        $declared = \array_filter(\array_map($rustOnly, ParametersTest::methods()));
+        $locked = \array_filter(\array_map($rustOnly, ParametersTest::locked()));
+
+        $this->assertNotEmpty($declared);
+        $this->assertSame($locked, $declared, 'Rust declarations do not match app/config/sdks/parameters.lock.json');
     }
 
     /** @param class-string<Service> $service */
@@ -186,16 +244,20 @@ final class SpecParityTest extends TestCase
     {
         $routes = $this->loadRustDeclarations();
         $prefix = "Appwrite\\Platform\\Modules\\$module\\Http\\";
-        $loaded = \array_filter(\get_declared_classes(), static fn (string $class) => \str_starts_with($class, $prefix));
+        $loaded = \array_filter(\get_declared_classes(), static fn (string $class) => \stripos($class, $prefix) === 0);
         $this->assertSame([], $loaded);
 
         // Only resolve the reference actions after checking that the exporter did not load them.
         $actions = (new $service())->getActions();
         $names = \array_column($routes[\strtolower($module)], 'name');
-        if ($module === 'Messaging') {
+        if (\in_array($module, ['Alerts', 'VCS', 'Webhooks', 'Organization', 'Project', 'Projects', 'GraphQL', 'Reviews', 'Videos'], true)) {
+            // Callback and other internal actions have no SDK method.
+            $actions = \array_filter($actions, static fn ($action) => !empty($action->getLabels()['sdk']));
+        }
+        if ($module !== 'Teams') {
             $this->assertSame(\array_keys($actions), $names);
         } else {
-            // Teams and Users retain their HTTP dispatch order.
+            // Teams retains its HTTP dispatch order.
             $this->assertEqualsCanonicalizing(\array_keys($actions), $names);
         }
 
@@ -251,6 +313,15 @@ final class SpecParityTest extends TestCase
                     }
                 }
                 $actual = $route->getParams()[$key]['validator'] ?? null;
+                if ($key === 'expiresAt' && \in_array($name, ['upsertPresence', 'updatePresence'], true)) {
+                    $this->assertIsCallable($actual);
+                    $reference = $expected();
+                    $validator = $actual();
+                    foreach (['-1 day', '+1 day', '+31 days'] as $offset) {
+                        $date = (new \DateTimeImmutable($offset))->format(DATE_ATOM);
+                        $this->assertSame($reference->isValid($date), $validator->isValid($date), "$name.$key.$offset");
+                    }
+                }
                 if ($key === 'default' && \in_array($name, ['createDatetimeAttribute', 'updateDatetimeAttribute', 'createDatetimeColumn', 'updateDatetimeColumn'], true)) {
                     // Resolve the same adapter limits that the specs task injects at render time.
                     $db = new Database(new MySQL(new \stdClass()), new Cache(new None()));
@@ -267,6 +338,18 @@ final class SpecParityTest extends TestCase
                     $this->assertSame($param['optional'], $route->getParams()[$key]['optional'], "$name.$key.optional");
                     $expected = $expected->getValidator();
                     $actual = $actual->getValidator();
+                }
+                if (\in_array($key, ['size', 'default'], true) && \preg_match('/^(create|update)(String|Varchar|Text|Mediumtext|Longtext)(Attribute|Column)$/', $name)) {
+                    $values = $key === 'size' ? [0, 1, 16381, 16382, APP_DATABASE_ATTRIBUTE_STRING_MAX_LENGTH, APP_DATABASE_ATTRIBUTE_STRING_MAX_LENGTH + 1] : ['', 'Hello World'];
+                    foreach ($values as $value) {
+                        $this->assertSame($expected->isValid($value), $actual->isValid($value), "$name.$key");
+                    }
+                }
+                if (\in_array($key, ['min', 'max', 'default'], true) && \preg_match('/^(create|update)(Float|Integer|BigInt)(Attribute|Column)$/', $name)) {
+                    $this->assertSame($expected::class, $actual::class, "$name.$key");
+                    foreach ([0, 1.5, '1.5', '42', 2147483648, PHP_INT_MAX] as $value) {
+                        $this->assertSame($expected->isValid($value), $actual->isValid($value), "$name.$key");
+                    }
                 }
                 if ($expected instanceof Permissions) {
                     $this->assertInstanceOf(Permissions::class, $actual);
@@ -295,7 +378,7 @@ final class SpecParityTest extends TestCase
     {
         $methods = [];
         foreach (\is_array($sdk) ? $sdk : [$sdk] as $method) {
-            $metadata = ['contentType' => $method->getContentType()];
+            $metadata = ['contentType' => $method->getContentType(), 'locationAuth' => $method->getLocationAuth()];
             // A shared route can expose different required inputs and auth for each SDK method.
             if ($method->getParameters() !== []) {
                 $metadata['summary'] = $method->getSummary();
@@ -311,13 +394,20 @@ final class SpecParityTest extends TestCase
     }
 
     /** @return array<string, list<array<string, mixed>>> */
-    private function loadRustDeclarations(): array
+    private function exportRustDeclarations(): array
     {
         $command = (new Command('/usr/local/bin/appwrite-rust'))->argument('spec-routes');
         $stdout = '';
         $stderr = '';
         $this->assertSame(0, Console::execute($command, '', $stdout, $stderr), 'Rust route export failed');
-        $routes = \json_decode($stdout, true, flags: JSON_THROW_ON_ERROR);
+
+        return \json_decode($stdout, true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    /** @return array<string, list<array<string, mixed>>> */
+    private function loadRustDeclarations(): array
+    {
+        $routes = $this->exportRustDeclarations();
         (new SpecPlatform($routes))->init(Service::TYPE_HTTP);
 
         return $routes;

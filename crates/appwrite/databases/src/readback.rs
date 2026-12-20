@@ -14,6 +14,26 @@ use utopia_telemetry::Counter;
 // A burst may fill the queue without taking that many database connections.
 static SNAPSHOTS: Semaphore = Semaphore::const_new(64);
 
+#[derive(Clone)]
+pub(crate) struct Nested {
+    pub key: String,
+    pub table: String,
+}
+
+/// Keep both images under the same queue permit, deadline and commit receipt.
+pub(crate) async fn with_nested<T>(
+    context: &Context,
+    owner: &str,
+    capture: impl std::future::Future<Output = (utopia_database::Result<T>, Option<Snapshot>)>,
+) -> (utopia_database::Result<T>, Option<Snapshot>) {
+    match context.extensions.get::<Nested>() {
+        Some(link) => {
+            Box::pin(utopia_database::database::readback::capture_link(owner, &link.key, &link.table, capture)).await
+        }
+        None => capture.await,
+    }
+}
+
 pub(crate) struct Slot {
     _snapshot: SemaphorePermit<'static>,
     readers: Arc<Semaphore>,
@@ -116,6 +136,18 @@ fn lock_word(adapter: &str, locked: Option<bool>) -> &'static str {
     }
 }
 
+fn is_update(route: &str) -> bool {
+    matches!(
+        route,
+        "updateDocument"
+            | "updateRow"
+            | "incrementDocumentAttribute"
+            | "decrementDocumentAttribute"
+            | "incrementRowColumn"
+            | "decrementRowColumn"
+    )
+}
+
 // Only log the comparison labels, never a document or a driver error.
 struct MismatchLog {
     route: &'static str,
@@ -132,7 +164,7 @@ impl Drop for MismatchLog {
         // from two writers that did not serialize tells itself apart from a bad write.
         let adapter = self.detail.engine();
         let row_lock = lock_word(adapter, self.detail.row_locked());
-        if matches!(route, "updateDocument" | "updateRow") {
+        if is_update(route) {
             tracing::info!(parent: None, route, word = "mismatch", reason = "none", ?fields, recheck, adapter, row_lock, "database update readback");
         } else {
             tracing::info!(parent: None, route, word = "mismatch", reason = "none", ?fields, recheck, adapter, row_lock, "database create readback");
@@ -155,7 +187,7 @@ impl Outcome {
 
     fn record(&self, word: &'static str, reason: &'static str) {
         self.count(word, reason);
-        if matches!(self.route, "updateDocument" | "updateRow") {
+        if is_update(self.route) {
             tracing::info!(parent: None, route = self.route, word, reason, "database update readback");
         } else {
             tracing::info!(parent: None, route = self.route, word, reason, "database create readback");

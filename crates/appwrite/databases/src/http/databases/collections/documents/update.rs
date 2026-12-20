@@ -215,7 +215,8 @@ pub(crate) async fn save(context: &mut Context, api: Api, operation: Operation) 
                 commit.observer(context),
             );
             let (result, snapshot) = if slot.is_ok() {
-                utopia_database::database::readback::capture_update(write).await
+                let capture = utopia_database::database::readback::capture_update(write);
+                crate::readback::with_nested(context, &parents.table, capture).await
             } else {
                 (write.await, None)
             };
@@ -265,11 +266,11 @@ pub(crate) async fn save(context: &mut Context, api: Api, operation: Operation) 
         updated
     };
     let updated_id = updated.id().to_owned();
-    let mut response = model::document(context, api, updated.clone())?;
+    let (mut response, payload) = model::written(context, api, updated)?;
     if let Some((commit, slot, snapshot)) = readback {
         commit.schedule(&mut response, slot, snapshot.filter(|row| row.is_target(&parents.table, &updated_id)));
     }
-    context.events.payload = Some(model::payload(api, updated));
+    context.events.payload = Some(payload);
     context.events.sensitive = relationship_keys;
     write::event(context, &parents, &database_id, &updated_id);
     Ok(response)

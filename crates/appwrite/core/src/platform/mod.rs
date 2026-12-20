@@ -34,7 +34,7 @@ use tower::{Service, ServiceBuilder};
 use utopia_database::{Authorization, Database};
 use utopia_http::{Compression, CompressionLayer, Method, Request, Response, Router};
 
-pub use context::{Context, EventState, Mode, Store};
+pub use context::{Context, Emission, EventState, Mode, Store};
 pub use hooks::resources::resource_token::ResourceToken;
 pub use params::ActionContext;
 pub use read_ahead::remember;
@@ -135,6 +135,7 @@ pub struct Route {
 pub enum Group {
     /// `api`: authentication, scopes, abuse and events.
     Api,
+    General,
     /// `auth`: the project's authentication methods apply.
     Auth,
     /// `session`: the route creates a session.
@@ -158,20 +159,31 @@ pub enum Group {
     /// `messaging`, a project service the console has none of.
     Messaging,
     Account,
+    Advisor,
+    Alerts,
+    Avatars,
+    Escalations,
+    GraphQL,
     Health,
     Locale,
+    Migrations,
     Notifications,
     /// `mock`: the routes the e2e suites stand in for third parties with, served in development
     /// only.
     Mock,
     Presences,
+    Project,
     Projects,
     Proxy,
+    Reviews,
     Storage,
     Teams,
     Token,
     Tokens,
     Usage,
+    Vcs,
+    Videos,
+    Webhooks,
     /// `transactions`: the databases' transactions.
     Transactions,
     Users,
@@ -515,6 +527,7 @@ macro_rules! route {
           description: $description:expr,
           $(group: $group:expr,)?
           auth: $auth:expr,
+          $(preview_only: $preview_only:expr,)?
           $(preview_only_platforms: $preview_only_platforms:expr,)?
           $(method_type: $method_type:expr,)?
           $(content_type: $content_type:expr,)?
@@ -543,6 +556,7 @@ macro_rules! route {
             $crate::platform::Labels {
                 $(contract: Some(&$crate::platform::params::Contract {
                     summary: $summary, description: $description, group: $crate::route!(@or [None] $(Some($group))?), auth: $auth,
+                    preview_only: $crate::route!(@or [false] $($preview_only)?),
                     preview_only_platforms: $crate::route!(@or [&[]] $($preview_only_platforms)?),
                     method_type: $crate::route!(@or [None] $(Some($method_type))?),
                     content_type: $crate::route!(@or [None] $(Some($content_type))?),

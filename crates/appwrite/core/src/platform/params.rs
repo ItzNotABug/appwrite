@@ -1,6 +1,7 @@
 //! Route parameters share their validation rules and SDK metadata.
 
 mod account;
+mod executions;
 
 use std::sync::Arc;
 
@@ -75,6 +76,17 @@ impl<'a> ActionContext<'a> {
 
     /// The request's scoped platform database. It stays read-only in shadow mode
     /// and never uses the project database's dry-run overlay.
+    /// The database a document write of `database` goes to (`$getDatabasesDB($database)`), `None`
+    /// for one on another server that the edition does not open.
+    pub async fn databases_db(&mut self, database: &Document) -> Result<Option<Database>> {
+        self.0.databases_db(database).await
+    }
+
+    /// A usage metric counted against a resource of the project.
+    pub fn resource_metric(&mut self, key: &str, value: i64, kind: &str, id: &str, internal_id: &str) {
+        self.0.resource_metric(key, value, kind, id, internal_id);
+    }
+
     pub fn platform_db(&self) -> Result<Database> {
         self.0.platform_db()
     }
@@ -583,8 +595,20 @@ pub enum SdkParameter {
     Optional(&'static str),
 }
 
+/// Consecutive models with the same status are alternatives for one response.
 fn sdk_responses(responses: &[(u16, &str)]) -> Value {
-    responses.iter().map(|(code, model)| json!({"code": code, "model": model})).collect()
+    responses
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|variants| {
+            let (code, first) = variants[0];
+            let model = if variants.len() == 1 {
+                Value::from(first)
+            } else {
+                variants.iter().map(|(_, model)| Value::from(*model)).collect()
+            };
+            json!({"code": code, "model": model})
+        })
+        .collect()
 }
 
 fn sdk_parameters(parameters: &[SdkParameter]) -> Value {
@@ -612,6 +636,8 @@ pub struct SdkMethod {
 
 #[derive(Clone, Copy, Debug)]
 pub enum SdkOptions {
+    /// Ordered security schemes for SDK location URLs.
+    LocationAuth(&'static [&'static str]),
     /// The main method uses the route's metadata and a subset of its inputs.
     Overloads {
         /// Use the HTTP summary unless the SDK method has its own.
@@ -644,12 +670,15 @@ pub struct Contract {
     pub summary: &'static str,
     pub description: &'static str,
     pub group: Option<&'static str>,
+    /// Hide the entire operation outside preview, including the canonical document.
+    pub preview_only: bool,
     /// SDK platforms that expose the operation only in preview builds.
     pub preview_only_platforms: &'static [&'static str],
     pub method_type: Option<&'static str>,
     pub content_type: Option<&'static str>,
     pub auth: &'static [&'static str],
     pub params: &'static [Field],
+    /// Consecutive models with the same status are alternatives for one response.
     pub responses: &'static [(u16, &'static str)],
 }
 
@@ -711,6 +740,9 @@ impl Route {
             }
             spec["sdkMethods"] = Value::Array(methods);
         }
+        if let SdkOptions::LocationAuth(schemes) = contract.options {
+            spec["locationAuth"] = json!(schemes);
+        }
         if let SdkOptions::Deprecated { since, replacement } = contract.options {
             spec["deprecated"] = json!({"since": since, "replaceWith": replacement});
         }
@@ -745,7 +777,9 @@ impl Route {
             spec["contentType"] = content_type.into();
         }
         spec["auth"] = json!(contract.auth);
-        if !contract.preview_only_platforms.is_empty() {
+        if contract.preview_only {
+            spec["previewOnly"] = true.into();
+        } else if !contract.preview_only_platforms.is_empty() {
             spec["previewOnlyPlatforms"] = json!(contract.preview_only_platforms);
         }
         spec["params"] = contract.params.iter().map(|field| field()).collect();

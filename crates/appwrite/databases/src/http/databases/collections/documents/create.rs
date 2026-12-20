@@ -188,8 +188,11 @@ pub(crate) async fn create(context: &mut Context, api: Api) -> Result<Response> 
         |batch| batch.first(),
         commit.observer(context),
     );
-    let (created, snapshot) =
-        if slot.is_ok() { utopia_database::database::readback::capture(write).await } else { (write.await, None) };
+    let (created, snapshot) = if slot.is_ok() {
+        crate::readback::with_nested(context, &parents.table, utopia_database::database::readback::capture(write)).await
+    } else {
+        (write.await, None)
+    };
     let mut created = match created {
         Ok(created) => created,
         Err(error) => {
@@ -211,11 +214,11 @@ pub(crate) async fn create(context: &mut Context, api: Api) -> Result<Response> 
     context.resource_metric(write::METRIC_WRITES, writes.max(1), "database", parents.database.id(), &database_sequence);
 
     let created_id = created.id().to_owned();
-    let mut response = model::document(context, api, created.clone())?;
+    let (mut response, payload) = model::written(context, api, created)?;
     response.set_status(StatusCode::CREATED);
     commit.schedule(&mut response, slot, snapshot.filter(|row| row.is_target(&parents.table, &created_id)));
     context.events.event = Some(EVENT.to_owned());
-    context.events.payload = Some(model::payload(api, created));
+    context.events.payload = Some(payload);
     context.events.sensitive = write::sensitive(&parents.collection);
     write::event(context, &parents, &database_id, &created_id);
     Ok(response)
