@@ -13,7 +13,7 @@ use appwrite_core::platform::Route;
 pub const ROUTES: &[Route] = &[
     // Databases: documents
     databases::collections::documents::list::ROUTE,
-    databases::collections::documents::query::ROUTE,
+    databases::collections::documents::queries::create::ROUTE,
     databases::collections::documents::get::ROUTE,
     databases::collections::documents::create::ROUTE,
     databases::collections::documents::update::ROUTE,
@@ -23,7 +23,7 @@ pub const ROUTES: &[Route] = &[
     databases::collections::documents::decrement::ROUTE,
     // TablesDB: rows
     tablesdb::tables::rows::list::ROUTE,
-    tablesdb::tables::rows::query::ROUTE,
+    tablesdb::tables::rows::queries::create::ROUTE,
     tablesdb::tables::rows::get::ROUTE,
     tablesdb::tables::rows::create::ROUTE,
     tablesdb::tables::rows::update::ROUTE,
@@ -36,12 +36,12 @@ pub const ROUTES: &[Route] = &[
     databases::transactions::create::ROUTE,
     databases::transactions::get::ROUTE,
     databases::transactions::delete::ROUTE,
-    databases::transactions::operations::ROUTE,
+    databases::transactions::operations::create::ROUTE,
     tablesdb::transactions::list::ROUTE,
     tablesdb::transactions::create::ROUTE,
     tablesdb::transactions::get::ROUTE,
     tablesdb::transactions::delete::ROUTE,
-    tablesdb::transactions::operations::ROUTE,
+    tablesdb::transactions::operations::create::ROUTE,
     databases::list::ROUTE,
     databases::get::ROUTE,
     databases::collections::list::ROUTE,

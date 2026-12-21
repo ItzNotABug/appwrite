@@ -6,8 +6,7 @@
 //! rendered through `utopia_image::Canvas` (the library PHP's ext-utopia `Canvas` is built from),
 //! supporting resizes, automatic gravity (`_APP_AUTOGRAVITY_HOST`), borders, radius, opacity,
 //! rotation, background, file-type logos, and JPEG, PNG, GIF, WebP and AVIF output. Only AVIF/HEIC
-//! inputs, HEIC output (`libheif` is not linked), resolution-limit errors and plan blocks stay
-//! refused to PHP ([`Unported`]).
+//! inputs and HEIC output (`libheif` is not linked) stay refused as unported ([`Unported`]).
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -23,6 +22,7 @@ use utopia_image::{Canvas, FocalPoint, Format, Gravity, Limits, OutputFormat, Tr
 use utopia_validators::object::{HexColor, Range, Text, Type, WhiteList};
 
 use appwrite_core::database::documents::{Attributes, sequence_text};
+use appwrite_core::platform::params;
 use appwrite_core::platform::{Context, Limit, Part, Route};
 use appwrite_core::unported::refuse;
 use appwrite_core::validators::uid;
@@ -117,6 +117,35 @@ const PROJECT_ACCESS: i64 = 24 * 60 * 60;
 const ABUSE: &[Limit] =
     &[Limit::attempts(&[Part::Ip, Part::Method, Part::Url, Part::UserId, Part::Param("fileId")], 60, 60)];
 
+appwrite_core::params! { spec Params {
+    appwrite_core::param!("bucketId", params::Uid, "Storage bucket unique ID. You can create a new storage bucket using the Storage service [server integration](https://appwrite.io/docs/server/storage#createBucket)."),
+    appwrite_core::param!("fileId", params::Uid, "File ID"),
+    appwrite_core::param!("width", crate::contract::Field::Range(0, 4000, 0), "Resize preview image width, Pass an integer between 0 to 4000."),
+    appwrite_core::param!("height", crate::contract::Field::Range(0, 4000, 0), "Resize preview image height, Pass an integer between 0 to 4000."),
+    appwrite_core::param!("gravity", crate::contract::Field::Gravity, "Image crop gravity. Can be one of auto,center,top-left,top,top-right,left,right,bottom-left,bottom,bottom-right"),
+    appwrite_core::param!("quality", crate::contract::Field::Range(-1, 100, -1), "Preview image quality. Pass an integer between 0 to 100. Defaults to keep existing image quality."),
+    appwrite_core::param!("borderWidth", crate::contract::Field::Range(0, 100, 0), "Preview image border in pixels. Pass an integer between 0 to 100. Defaults to 0."),
+    appwrite_core::param!("borderColor", crate::contract::Field::HexColor, "Preview image border color. Use a valid HEX color, no # is needed for prefix."),
+    appwrite_core::param!("borderRadius", crate::contract::Field::Range(0, 4000, 0), "Preview image border radius in pixels. Pass an integer between 0 to 4000."),
+    appwrite_core::param!("opacity", crate::contract::Field::Opacity, "Preview image opacity. Only works with images having an alpha channel (like png). Pass a number between 0 to 1."),
+    appwrite_core::param!("rotation", crate::contract::Field::Range(-360, 360, 0), "Preview image rotation in degrees. Pass an integer between -360 and 360."),
+    appwrite_core::param!("background", crate::contract::Field::HexColor, "Preview image background color. Only works with transparent images (png). Use a valid HEX color, no # is needed for prefix."),
+    appwrite_core::param!("output", crate::contract::Field::Output, "Output format type (jpeg, jpg, png, gif, webp, heic and avif). Pass auto to serve avif or webp when the client's Accept header supports it, falling back to the original format."),
+    appwrite_core::param!("token", params::Text(512, ""), "File token for accessing this file."),
+} }
+
+const SDK: params::Contract = params::Contract {
+    method_type: Some("location"),
+    content_type: Some("image/*"),
+    options: crate::contract::LOCATION,
+    ..crate::contract::files(
+        "Get file preview",
+        "Get a file preview image. Currently, this method supports preview for image files (jpg, png, and gif), other supported formats, like pdf, docs, slides, and spreadsheets, will return the file icon image. You can also pass query string arguments for cutting and resizing your preview image. Set `output` to `auto` to receive avif or webp when the client's `Accept` header supports it, falling back to the original image format. Preview is supported only for image files smaller than 10MB.\n",
+        Params::FIELDS,
+        &[(200, "none")],
+    )
+};
+
 pub const ROUTE: Route = appwrite_core::route!(
     crate::Method::GET, PATH,
     namespace: "storage",
@@ -129,6 +158,7 @@ pub const ROUTE: Route = appwrite_core::route!(
         abuse: ABUSE,
         // The action keeps its cache itself (see `response_cache`); `cache.negotiate` still
         // resolves `output=auto` (`Context::negotiated_params`).
+        contract: Some(&SDK),
         cache_negotiate: &[("output", OUTPUTS_AUTO)],
         ..LABELS
     },
@@ -163,17 +193,8 @@ const RENDERING_BUCKETS: [f64; 14] = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25
 
 /// The action, noting in `load` whether the cache entry was a hit or a miss.
 async fn serve(context: &mut Context, load: &mut Option<&'static str>) -> Result<Response> {
-    // Cloud's billing refuses previews on a plan without them (`APILimits`).
-    let privileged = context.is_privileged();
-    let blocked = context.state.hooks.plan(context).is_some_and(|plan| {
-        plan.get("imageTransformations").and_then(Json::as_i64) == Some(-1)
-            && plan.get("imageTransformations").is_some_and(Json::is_i64)
-    });
-    if blocked && !privileged {
-        return Err(refuse(context, Unported::Plan));
-    }
-
     // The init hook: the cached entry, read before the action's params are validated.
+    let privileged = context.is_privileged();
     let negotiated = context.negotiated_params();
     let shadow = context.state.is_shadow();
     let key = response_cache::identifier(
@@ -273,8 +294,7 @@ async fn serve(context: &mut Context, load: &mut Option<&'static str>) -> Result
 
     let canvas = match Canvas::decode(&source, limits()) {
         Ok(canvas) => canvas,
-        // PHP names the source's declared size in its message: left to PHP.
-        Err(utopia_image::Error::LimitExceeded) => return Err(refuse(context, Unported::Resolution)),
+        Err(utopia_image::Error::LimitExceeded) => return Err(resolution_exceeded(&source)),
         Err(error) => return Err(Error::with_message(ErrorType::StorageFileTypeUnsupported, error.to_string())),
     };
 
@@ -328,8 +348,7 @@ async fn serve(context: &mut Context, load: &mut Option<&'static str>) -> Result
             histogram.record(rendering.elapsed().as_secs_f64(), &[]);
             Bytes::from(data)
         }
-        // PHP names the source's declared size in its message: left to PHP.
-        Err(utopia_image::Error::LimitExceeded) => return Err(refuse(context, Unported::Resolution)),
+        Err(utopia_image::Error::LimitExceeded) => return Err(resolution_exceeded(&source)),
         Err(error) => return Err(Error::with_message(ErrorType::StorageFileTypeUnsupported, error.to_string())),
     };
     let content_type = OUTPUTS.iter().find(|(name, _)| *name == output).map_or("image/jpeg", |(_, mime)| mime);
@@ -343,16 +362,12 @@ async fn serve(context: &mut Context, load: &mut Option<&'static str>) -> Result
     let mut response = Response::new();
     if !shadow {
         // The init hook's miss.
-        response
-            .add_header("Cache-Control", "no-cache, no-store, must-revalidate")
-            .add_header("Pragma", "no-cache")
-            .add_header("Expires", "0")
-            .add_header("X-Appwrite-Cache", "miss");
+        response.add_header("Pragma", "no-cache").add_header("Expires", "0").add_header("X-Appwrite-Cache", "miss");
     }
     if negotiated_output {
         response.add_header("Vary", "Accept");
     }
-    response.add_header("Cache-Control", cache_control);
+    response.set("cache-control", &cache_control);
     response.set_content_type(content_type, "");
     response.stage(data.clone());
 
@@ -484,6 +499,14 @@ fn extension(path: &str) -> String {
 
 /// `storage-image-limits`: `_APP_IMAGES_LIMIT_WIDTH`, `_HEIGHT` and `_MEMORY`, each its
 /// default when unset or not positive.
+fn resolution_exceeded(source: &[u8]) -> Error {
+    let (width, height) = Canvas::dimensions(source).unwrap_or((0, 0));
+    Error::with_message(
+        ErrorType::StorageImageResolutionExceeded,
+        format!("Image resolution {width}x{height} exceeds the maximum allowed for processing"),
+    )
+}
+
 fn limits() -> Limits {
     let limit = |name: &str, default: u64| {
         utopia_system::env(name)

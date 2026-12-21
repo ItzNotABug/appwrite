@@ -114,7 +114,7 @@ async fn a_miss_renders_and_the_next_request_hits() {
     assert_eq!(miss.status, 200, "{}", String::from_utf8_lossy(&miss.body));
     assert_eq!(miss.header("content-type"), "image/png");
     assert_eq!(miss.header("x-appwrite-cache"), "miss");
-    assert_eq!(miss.header("cache-control"), "no-cache, no-store, must-revalidate, private, max-age=2592000");
+    assert_eq!(miss.header("cache-control"), "private, max-age=2592000");
     assert_eq!((miss.header("pragma"), miss.header("expires")), ("no-cache", "0"));
     assert_eq!(decoded(&miss.body), (40, 20, utopia_image::Format::Png));
     // The bytes are the library's own for this transform.
@@ -445,6 +445,25 @@ async fn php_errors() {
     cleanup("previews-errors");
 }
 
+#[utopia_async::test]
+async fn image_resolution_exceeded_reports_declared_dimensions() {
+    let test = "previews-resolution-exceeded";
+    let (platform, db) = serving(test).await;
+    let bomb = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/resources/disk-a/image-bomb.png"),
+    )
+    .unwrap();
+    put(&db, &directory(test), "bomb", "image-bomb.png", "image/png", &bomb).await;
+
+    let answer = preview(&platform, "bomb", "", &[ADA]).await;
+    assert_eq!((answer.status, answer.kind().as_str()), (400, "storage_image_resolution_exceeded"));
+    let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(message.contains("60000x1"), "unexpected message: {message}");
+
+    cleanup(test);
+}
+
 /// `Get.php:156-158`: a bucket without transformations refuses all but a key or a privileged user.
 #[utopia_async::test]
 async fn a_bucket_without_transformations() {
@@ -508,7 +527,7 @@ async fn edition_hook_controls_preview_cache_control() {
     let miss = preview(&platform, "png", "width=32", &[ADA]).await;
     assert_eq!(miss.status, 200, "{}", String::from_utf8_lossy(&miss.body));
     assert_eq!(miss.header("x-appwrite-cache"), "miss");
-    assert_eq!(miss.header("cache-control"), "no-cache, no-store, must-revalidate, public, max-age=2592000");
+    assert_eq!(miss.header("cache-control"), "public, max-age=2592000");
 
     settle().await;
     let hit = preview(&platform, "png", "width=32", &[ADA]).await;
@@ -521,7 +540,7 @@ async fn edition_hook_controls_preview_cache_control() {
     assert_eq!(auto_miss.status, 200, "{}", String::from_utf8_lossy(&auto_miss.body));
     assert_eq!(auto_miss.header("x-appwrite-cache"), "miss");
     assert_eq!(auto_miss.header("vary"), "Accept");
-    assert_eq!(auto_miss.header("cache-control"), "no-cache, no-store, must-revalidate, private, max-age=2592000");
+    assert_eq!(auto_miss.header("cache-control"), "private, max-age=2592000");
 
     settle().await;
     let auto_hit = preview(&platform, "png", "width=32&output=auto", &[ADA, ("accept", "image/webp")]).await;
@@ -529,6 +548,44 @@ async fn edition_hook_controls_preview_cache_control() {
     assert_eq!(auto_hit.header("x-appwrite-cache"), "hit");
     assert_eq!(auto_hit.header("vary"), "Accept");
     assert_eq!(auto_hit.header("cache-control"), "private, max-age=15552000");
+
+    cleanup(test);
+}
+
+struct StarterPlanHooks;
+
+impl Hooks for StarterPlanHooks {
+    fn plan(&self, _context: &Context) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let mut plan = serde_json::Map::new();
+        plan.insert("imageTransformations".to_owned(), serde_json::Value::from(-1));
+        Some(plan)
+    }
+}
+
+/// Edition billing hooks decide whether a plan blocks previews before the action runs.
+/// Once allowed past init (e.g. billing disabled or exempt org), the action serves the preview
+/// rather than refusing it as unported.
+#[utopia_async::test]
+async fn starter_plan_preview_serves_when_edition_allows_it() {
+    let test = "previews-starter-plan";
+    let _ = cache_root();
+    let pools = pools(test).await;
+    let (_, db) = seed(&pools).await;
+    cache_collection(&db).await;
+    let dir = directory(test);
+    put(&db, &dir, "png", "photo.png", "image/png", &image(OutputFormat::Png)).await;
+    let platform = platform_with(
+        &pools,
+        Arc::new(utopia_cache::Memory::new()),
+        fake_redis(Commands::default()),
+        None,
+        Arc::new(StarterPlanHooks),
+    )
+    .await;
+
+    let answer = preview(&platform, "png", "width=32", &[ADA]).await;
+    assert_eq!(answer.status, 200, "{}", String::from_utf8_lossy(&answer.body));
+    assert_eq!(answer.header("content-type"), "image/png");
 
     cleanup(test);
 }

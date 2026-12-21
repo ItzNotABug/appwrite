@@ -8,6 +8,19 @@ use std::time::Duration;
 
 use utopia_system::{env, env_or, env_raw};
 
+/// Shared static data for the HTTP server and offline spec generation.
+pub fn assets_root() -> PathBuf {
+    PathBuf::from(env_or("_APP_RUST_ASSETS", "/usr/src/code").as_ref())
+}
+
+/// Documentation links and contact address for CLI spec generation.
+pub fn spec_contacts() -> (String, String) {
+    (
+        env_or("_APP_HOME", "https://appwrite.io").into_owned(),
+        env_or("_APP_SYSTEM_TEAM_EMAIL", "team@appwrite.io").into_owned(),
+    )
+}
+
 /// An integer setting: the variable (trimmed) when it is set, not empty or
 /// `"0"`, and an integer; `default` otherwise.
 pub fn env_int(name: &str, default: i64) -> i64 {
@@ -227,10 +240,35 @@ pub fn signing_keys(raw: &dyn Fn(&str) -> Option<String>) -> Result<(String, Vec
     Ok((current, accepted))
 }
 
+/// Decode and transform limits from PHP's image resource policy.
+#[derive(Debug, Clone)]
+pub struct AvatarLimits {
+    pub width: u64,
+    pub height: u64,
+    pub memory: u64,
+}
+
+impl AvatarLimits {
+    fn from_env() -> Self {
+        let limit = |name: &str, default: u64| {
+            env(name)
+                .map(|value| php_std::format::str_to_float(value.trim().as_bytes()) as i64)
+                .filter(|value| *value > 0)
+                .map_or(default, |value| value as u64)
+        };
+        Self {
+            width: limit("_APP_IMAGES_LIMIT_WIDTH", 50_000),
+            height: limit("_APP_IMAGES_LIMIT_HEIGHT", 50_000),
+            memory: limit("_APP_IMAGES_LIMIT_MEMORY", 576 * 1024 * 1024),
+        }
+    }
+}
+
 /// All configuration used by the Rust API.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub development: bool,
+    pub avatar_limits: AvatarLimits,
     /// The build's version: `_APP_VERSION`, which a Cloud image sets to its release tag, or
     /// [`crate::VERSION`] when it is not set.
     pub version: String,
@@ -385,6 +423,8 @@ pub struct Config {
     /// The domains Appwrite owns (`_APP_DOMAIN_FUNCTIONS_FALLBACK`,
     /// `_APP_DOMAIN_FUNCTIONS`, `_APP_DOMAIN_SITES`, each a list).
     pub appwrite_domains: Vec<String>,
+    /// Console resource checks exclude the router-only fallback domains.
+    pub rule_domains: crate::console::resources::RuleDomains,
     /// `_APP_DOMAIN_FUNCTIONS_FALLBACK`, a list: the router serves only one level below each.
     pub functions_fallback_domains: Vec<String>,
     /// `_APP_OPTIONS_ROUTER_PROTECTION=enabled`: a host that is neither the platform's nor a
@@ -500,6 +540,7 @@ impl Config {
         let (signing_key, signing_keys) = signing_keys(&env_raw).unwrap_or_default();
 
         Self {
+            avatar_limits: AvatarLimits::from_env(),
             development: env_or("_APP_ENV", "production") == "development",
             version: env("_APP_VERSION").filter(|v| !v.is_empty()).unwrap_or_else(|| crate::VERSION.to_owned()),
             edition: env_or("_APP_EDITION", "self-hosted").into_owned(),
@@ -548,7 +589,7 @@ impl Config {
             pwned_dsn: env_or("_APP_PWNED_PASSWORDS_DSN", "none://localhost").into_owned(),
             geo_endpoint: None,
             geo_secret: env("_APP_GEO_SECRET"),
-            assets: PathBuf::from(env_or("_APP_RUST_ASSETS", "/usr/src/code").as_ref()),
+            assets: assets_root(),
             storage_cache: PathBuf::from(env_or("_APP_RUST_STORAGE_CACHE", "/storage/cache").as_ref()),
             autogravity_host: env_or("_APP_AUTOGRAVITY_HOST", "").into_owned(),
             port: env_int("_APP_RUST_PORT", 8080) as u16,
@@ -612,6 +653,11 @@ impl Config {
                 .iter()
                 .flat_map(|name| domain_list(&env_or(name, "")))
                 .collect(),
+            rule_domains: crate::console::resources::RuleDomains::new(
+                domain_list(&env_or("_APP_DOMAIN_SITES", "")),
+                domain_list(&env_or("_APP_DOMAIN_FUNCTIONS", "")),
+                &env_or("_APP_CUSTOM_DOMAIN_DENY_LIST", ""),
+            ),
             functions_fallback_domains: domain_list(&env_or("_APP_DOMAIN_FUNCTIONS_FALLBACK", "")),
             router_protection: env_or("_APP_OPTIONS_ROUTER_PROTECTION", "disabled") == "enabled",
             executions_dsn: executions_dsn(),

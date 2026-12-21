@@ -173,7 +173,7 @@ fn every_route_is_its_php_action() {
         }
 
         let api = if route.namespace() == "tablesDB" { Api::Tables } else { Api::Collections };
-        let (group, resource) = (api.group_param(), api.resource_param());
+        let group = api.group_param();
         let spec = route.spec();
         let params: Vec<&str> = match route.method().as_str() {
             "GET" if matches!(sdk, "listTransactions" | "getTransaction") => {
@@ -464,7 +464,19 @@ fn every_route_is_its_php_action() {
                 assert_eq!(spec["responses"][0]["code"], 201, "{at}");
                 vec!["ttl"]
             }
-            "POST" if route.path().ends_with("/operations") => vec!["transactionId", "operations"],
+            "POST" if route.path().ends_with("/operations") => {
+                let spec = spec.as_ref().expect("transaction operations declare the batch");
+                assert_eq!(spec["params"][0]["injections"][0], "dbForProject", "{at}");
+                assert_eq!(spec["params"][1]["validator"], "TransactionOperations", "{at}");
+                assert_eq!(
+                    spec["params"][1]["type"],
+                    if action.namespace == "databases" { "legacy" } else { "tablesdb" },
+                    "{at}"
+                );
+                assert_eq!(spec["responses"][0]["code"], 201, "{at}");
+                assert_eq!(spec["responses"][0]["model"], "transaction", "{at}");
+                vec!["transactionId", "operations"]
+            }
             "PATCH" if route.path().ends_with("/transactions/:transactionId") => {
                 vec!["transactionId", "commit", "rollback"]
             }
@@ -527,17 +539,83 @@ fn every_route_is_its_php_action() {
                 vec!["databaseId", group, "key"]
             }
             "GET" | "POST" if route.name().starts_with("list") || sdk == "createQuery" => {
-                vec!["databaseId", group, "queries", "transactionId", "total", "ttl"]
+                let spec = spec.as_ref().expect("document and row lists declare SDK contracts");
+                let fields = spec["params"].as_array().unwrap();
+                assert_eq!(fields[2]["max"], if sdk == "createQuery" { 0 } else { 4096 }, "{at}");
+                assert_eq!(fields[2]["arrayMax"], 100, "{at}");
+                assert_eq!(fields[3]["nullable"], true, "{at}");
+                assert_eq!(fields[4]["default"], true, "{at}");
+                assert_eq!(fields[5]["max"], 86_400, "{at}");
+                assert_eq!(
+                    spec["responses"][0]["model"],
+                    if api == Api::Tables { "rowList" } else { "documentList" },
+                    "{at}"
+                );
+                fields.iter().map(|field| field["name"].as_str().unwrap()).collect()
             }
-            "GET" => vec!["databaseId", group, resource, "queries", "transactionId"],
-            "POST" => vec!["databaseId", resource, group, "data", "permissions", api.sdk_group(), "transactionId"],
+            "GET" => {
+                let spec = spec.as_ref().expect("single document and row reads declare SDK contracts");
+                let fields = spec["params"].as_array().unwrap();
+                for index in [0, 1, 2, 4] {
+                    assert_eq!(fields[index]["injections"][0], "dbForProject", "{at}");
+                }
+                assert_eq!(fields[3]["max"], 4096, "{at}");
+                assert_eq!(fields[3]["arrayMax"], 100, "{at}");
+                assert_eq!(fields[4]["nullable"], true, "{at}");
+                assert_eq!(spec["responses"][0]["model"], if api == Api::Tables { "row" } else { "document" }, "{at}");
+                fields.iter().map(|field| field["name"].as_str().unwrap()).collect()
+            }
+            "POST" => {
+                let spec = spec.as_ref().expect("single and bulk creates declare SDK contracts");
+                let fields = spec["params"].as_array().unwrap();
+                let methods = spec["sdkMethods"].as_array().unwrap();
+                assert_eq!(methods.len(), 2, "{at}");
+                assert_eq!(methods[0]["sdk"], sdk, "{at}");
+                assert_eq!(methods[1]["sdk"], format!("{sdk}s"), "{at}");
+                if api == Api::Collections {
+                    assert_eq!(methods[0]["deprecated"]["replaceWith"], "tablesDB.createRow", "{at}");
+                    assert_eq!(methods[1]["deprecated"]["replaceWith"], "tablesDB.createRows", "{at}");
+                }
+                assert_eq!(fields[5]["injections"][0], "plan", "{at}");
+                fields.iter().map(|field| field["name"].as_str().unwrap()).collect()
+            }
             "PATCH" if route.name().starts_with("increment") || route.name().starts_with("decrement") => {
                 let field = if api == Api::Collections { "attribute" } else { "column" };
                 let limit = if route.name().starts_with("increment") { "max" } else { "min" };
-                vec!["databaseId", group, resource, field, "value", limit, "transactionId"]
+                let spec = spec.as_ref().expect("numeric writes declare SDK contracts");
+                let fields = spec["params"].as_array().unwrap();
+                for index in [0, 1, 2, 3, 6] {
+                    assert_eq!(fields[index]["injections"][0], "dbForProject", "{at}");
+                }
+                assert_eq!(fields[3]["name"], field, "{at}");
+                assert_eq!(fields[4]["default"], 1, "{at}");
+                assert_eq!(fields[5]["name"], limit, "{at}");
+                assert_eq!(fields[5]["nullable"], true, "{at}");
+                assert_eq!(fields[5]["example"], if limit == "max" { "100" } else { "0" }, "{at}");
+                assert_eq!(fields[6]["nullable"], true, "{at}");
+                fields.iter().map(|field| field["name"].as_str().unwrap()).collect()
             }
-            "PATCH" | "PUT" => vec!["databaseId", group, resource, "data", "permissions", "transactionId"],
-            _ => vec!["databaseId", group, resource, "transactionId"],
+            "PATCH" | "PUT" => {
+                let spec = spec.as_ref().expect("single updates and upserts declare SDK contracts");
+                let fields = spec["params"].as_array().unwrap();
+                let upsert = route.method().as_str() == "PUT";
+                let custom = upsert && api == Api::Collections;
+                assert_eq!(fields[2]["validator"], if custom { "CustomId" } else { "UID" }, "{at}");
+                assert_eq!(fields[4]["nullable"], true, "{at}");
+                assert_eq!(fields[5]["nullable"], true, "{at}");
+                assert_eq!(spec["responses"][0]["code"], if upsert { 201 } else { 200 }, "{at}");
+                fields.iter().map(|field| field["name"].as_str().unwrap()).collect()
+            }
+            "DELETE" => {
+                let spec = spec.as_ref().expect("single deletes declare SDK contracts");
+                assert_eq!(spec["contentType"], "", "{at}");
+                let fields = spec["params"].as_array().unwrap();
+                assert_eq!(fields[3]["nullable"], true, "{at}");
+                assert_eq!(spec["responses"][0]["code"], 204, "{at}");
+                assert_eq!(spec["responses"][0]["model"], "none", "{at}");
+                fields.iter().map(|field| field["name"].as_str().unwrap()).collect()
+            }
+            _ => panic!("unexpected document operation {at}"),
         };
         assert_eq!(action.params, params, "{at}");
     }
