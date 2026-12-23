@@ -4,21 +4,24 @@ mod account;
 mod databases;
 pub use databases::{ObserveWrite, WriteObservation};
 mod executions;
+mod notifications;
 mod static_list;
+mod usage;
 
 pub use static_list::StaticList;
 
 use std::sync::Arc;
 
+use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde_json::{Value, json};
 use utopia_database::{Database, Document, Query};
 
-use super::{Context, Route};
+use super::{Context, Hooks, Route};
 use crate::Result;
 use crate::database::{
     LIMIT_COUNT, Project,
-    collections::{Schema, StaticSchema},
+    collections::{self, Schema, StaticSchema},
     cursor,
     documents::{self, Device, Team, User},
 };
@@ -26,6 +29,13 @@ use crate::locale::phones::Phones;
 use crate::locale::places::{Catalog, Places};
 use crate::response::{Extension, ModelAttribute, Render};
 use crate::share::Share;
+
+pub(crate) async fn check_cache_health(cache: &utopia_cache::Cache) -> Result<()> {
+    if matches!(cache.ping().await, Ok(true)) {
+        return Ok(());
+    }
+    Err(crate::Error::with_message(crate::ErrorType::GeneralServerError, "Cache failure on: cache"))
+}
 
 /// Services available to a typed action. Only the dispatcher validates request
 /// input. Deliberately no Deref or accessor to the underlying Context.
@@ -81,12 +91,9 @@ impl<'a> ActionContext<'a> {
         hooks.user_created(&*self.0, db, user).await
     }
 
-    /// Dry-run invites must not notify external listeners.
-    pub async fn email_verified(&self, user: &User) -> Result<()> {
-        if self.is_shadow() {
-            return Ok(());
-        }
-        self.0.state.hooks.email_verified(self.project(), user).await
+    /// [`Context::dispatch`]: runs the listeners of `event`.
+    pub async fn dispatch(&mut self, event: &dyn crate::bus::Event) {
+        self.0.dispatch(event).await;
     }
 
     pub fn single_organization(&self) -> bool {
@@ -134,6 +141,22 @@ impl<'a> ActionContext<'a> {
         self.0.platform_db()
     }
 
+    /// Ping the configured cache without exposing adapter errors.
+    pub async fn cache_health(&self) -> Result<()> {
+        check_cache_health(&self.0.state.cache).await
+    }
+
+    /// Check the publisher connection without publishing a message.
+    pub async fn pubsub_health(&self) -> Result<()> {
+        super::state::check_pubsub_health(self.0.state.pubsub.clone()).await
+    }
+
+    /// Database health exposes pool aliases and elapsed milliseconds in configuration order.
+    pub async fn database_health(&self) -> Result<Vec<(String, u64)>> {
+        let pools = crate::config::database_health_pools(&self.0.state.config.databases);
+        self.0.state.databases.health(pools).await
+    }
+
     /// Mark the request immediately before its first side effect so PHP cannot
     /// replay it, even if the operation later fails. See [`Context::commit`].
     pub fn commit(&mut self) {
@@ -164,6 +187,29 @@ impl<'a> ActionContext<'a> {
     /// without a fallback header.
     pub fn refuse(&mut self, reason: impl crate::unported::Reason) -> crate::Error {
         crate::unported::refuse(self.0, reason)
+    }
+
+    /// [`Context::search`].
+    pub fn search(
+        &self,
+        db: &Database,
+        collection: &str,
+        queries: Vec<Query>,
+        total: bool,
+    ) -> BoxFuture<'static, utopia_database::Result<(Vec<Document>, i64)>> {
+        self.0.search(db, collection, queries, total)
+    }
+
+    /// [`Context::search`] with typed documents.
+    pub async fn search_page<T: for<'d> From<&'d Document>>(
+        &self,
+        db: &Database,
+        collection: &str,
+        queries: Queries,
+        total: bool,
+    ) -> Result<(Vec<T>, i64)> {
+        let (page, total) = self.search(db, collection, queries.into_inner(), total).await?;
+        Ok((documents::all(&page), total))
     }
 
     /// Reserve the project's share before taking a connection. Shadow reads
@@ -220,6 +266,11 @@ impl<'a> ActionContext<'a> {
         self.0.is_key()
     }
 
+    /// Whether the GraphQL API made the request for its caller.
+    pub fn is_graphql(&self) -> bool {
+        self.0.request.header_or_empty("x-appwrite-source") == "graphql"
+    }
+
     pub fn is_privileged(&self) -> bool {
         self.0.is_privileged()
     }
@@ -242,6 +293,10 @@ impl<'a> ActionContext<'a> {
 
     pub fn site_attributes(&self) -> &'static [ModelAttribute] {
         self.0.state.hooks.site_attributes(self.0)
+    }
+
+    pub fn rule_attributes(&self) -> &'static [ModelAttribute] {
+        self.0.state.hooks.rule_attributes(self.0)
     }
 
     pub fn team_model(&self, team: &Team) -> Option<Extension> {
@@ -620,6 +675,25 @@ impl Input for QueryList {
 impl Parameter for QueryList {
     fn metadata(&self) -> Value {
         json!({"default": [], "validator": self.1, "optional": true})
+    }
+}
+
+/// A [`QueryList`] that also accepts the fields an edition adds, which its hooks name.
+pub struct ExtendedQueries(pub QueryList, pub fn(&dyn Hooks) -> &'static [collections::Field]);
+
+impl Input for ExtendedQueries {
+    type Output = Queries;
+
+    fn read(&self, context: &mut Context, name: &str) -> Result<Queries> {
+        let Self(QueryList(schema, _), fields) = self;
+        let validator = schema.validator_with(fields(context.state.hooks.as_ref()));
+        context.named_queries(name, &validator).map(Queries)
+    }
+}
+
+impl Parameter for ExtendedQueries {
+    fn metadata(&self) -> Value {
+        self.0.metadata()
     }
 }
 
